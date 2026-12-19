@@ -1,6 +1,6 @@
 export type Team = "red" | "blue";
 export type Seat = Team | "spectator";
-export type Phase = "home" | "lobby" | "arena" | "finished";
+export type Phase = "home" | "lobby" | "choosing" | "arena" | "finished";
 export type JudgeStatus = "OK" | "WA" | "TL" | "RE" | "CE" | "MLE" | "OLE" | "UKE" | "PD";
 export type VoteKind = "replace-problem" | "delete-problem" | "draw" | "surrender";
 export type VoteStatus = "open" | "passed" | "rejected" | "cancelled";
@@ -25,6 +25,21 @@ export type Problem = {
   score: number;
   title?: string;
   difficulty?: number;
+  /** 洛谷官方算法标签，用于按 tag 筛选题目 */
+  tags?: string[];
+  /** 手动抽题时选择的任一标签，供换题沿用。 */
+  requiredTags?: string[];
+  /**
+   * Choose tag 模式的题目归属：
+   *   team  = 哪一队投出了这道题的标签（null 表示不参与投票/全 Tag）
+   *   tags  = 该队选择的标签（空数组表示该队放弃 → 视为全集）
+   *   skipped = 这道题不参与 Choose tag（例如「青青青蓝蓝紫」里第一个青）
+   */
+  chosenBy?: {
+    team: Team;
+    tags: string[];
+    skipped?: boolean;
+  };
   solvedBy?: {
     team: Team;
     playerId: string;
@@ -95,6 +110,10 @@ export type DuelState = {
   votes: Record<string, Vote>;
   system: SystemMessage[];
   winner?: Team | "draw";
+  /** Choose tag 阶段：本阶段截止时间戳（毫秒）。超时后未提交的队视为全集。 */
+  choosingUntil?: number;
+  /** 已提交标签的队伍（red/blue），用于判断双方是否都投完 */
+  tagChosenTeams?: Team[];
   lamport: number;
 };
 
@@ -154,6 +173,26 @@ export type DuelEvent =
       id: string;
       lamport: number;
       issuedAt: number;
+    }
+  | {
+      /**
+       * Choose tag 模式：一队为"分给本队的那一半题目"提交标签。
+       *
+       * 时机：所有人准备好、进入 choosing 阶段后，60 秒内提交。
+       * 若某队超时未提交，则该队负责的题目视为"全集"（不限制标签）。
+       */
+      type: "tag.chosen";
+      roomId: string;
+      actorId: string;
+      id: string;
+      lamport: number;
+      issuedAt: number;
+      /** 提交者所在队 */
+      team: Team;
+      /** 每道题（按 pid）该队指定的标签；空数组表示放弃 → 全集 */
+      picks: Record<string, string[]>;
+      /** Signed draw results allow historical matches to replay across bank updates. */
+      drawn?: import("./tagDraw").TagDraw;
     }
   | {
       type: "chat.sent";

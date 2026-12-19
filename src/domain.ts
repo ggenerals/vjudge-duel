@@ -106,6 +106,27 @@ export const sortProblemsByDifficulty = (problems: Problem[]): Problem[] =>
     .sort((a, b) => (a.difficulty ?? 99) - (b.difficulty ?? 99))
     .map((problem, index) => ({ ...problem, score: scoreForIndex(index) }));
 
+// 比赛进行中改变题目集合时使用的重排：只按难度重排位置，【不重新分配分数】。
+//
+// 原来的 bug：换题（replace-problem）和删题（delete-problem）都调用了
+// sortProblemsByDifficulty，而该函数会用 scoreForIndex(index) 给所有题目重新打分。
+// 于是换掉一道题之后：
+//   1) 新题按“低一级难度”选入（pickReplacementProblem 的设计），整场难度分布被拉低；
+//   2) 全部题目按新难度重排，分数 100/150/200... 重新分配一遍，
+//      原本已经抢下的题分值也变了，胜利线（总分/2 的修正值）跟着漂移，
+//      已结算的比分瞬间失真。
+// 比赛期间分数必须锚定在看板上，所以这里保留每道题原有的 score。
+export const reorderProblemsKeepingScores = (problems: Problem[]): Problem[] =>
+  [...problems].sort((a, b) => (a.difficulty ?? 99) - (b.difficulty ?? 99));
+
+// 整场总分不变的前提下，把分数重新摊到各位置上（仅在需要“按位置分配分数”时使用）。
+export const rebalanceScoresInPlace = (problems: Problem[]): Problem[] => {
+  const pool = problems
+    .map((problem) => problem.score)
+    .sort((a, b) => a - b);
+  return problems.map((problem, index) => ({ ...problem, score: pool[index] ?? scoreForIndex(index) }));
+};
+
 export const applyEvents = (roomId: string, events: DuelEvent[]): DuelState =>
   events
     .filter((event) => event.roomId === roomId)
@@ -148,10 +169,21 @@ export const applyEvent = (state: DuelState, event: DuelEvent): DuelState => {
       break;
     case "game.started":
       if (canAcceptStart(next)) {
-        next.phase = "arena";
-        next.startedAt = event.issuedAt;
-        pushSystem(next, `${matchTitle(next)} 开始`, event.issuedAt);
+        // Choose tag 模式：所有人准备好后先进 choosing 阶段，
+        // 由双方在 60 秒内提交标签，提交完（或超时）才真正开赛。
+        if (problemsNeedTagChoosing(next)) {
+          next.phase = "choosing";
+          next.choosingUntil = event.issuedAt + CHOOSE_TAG_WINDOW_MS;
+          pushSystem(next, "进入选标签阶段，双方有 60 秒提交标签", event.issuedAt);
+        } else {
+          next.phase = "arena";
+          next.startedAt = event.issuedAt;
+          pushSystem(next, `${matchTitle(next)} 开始`, event.issuedAt);
+        }
       }
+      break;
+    case "tag.chosen":
+      applyTagChosen(next, event.team, event.actorId, event.picks, event.issuedAt, event.drawn);
       break;
     case "chat.sent":
       if (!applySystemChatCommand(next, event)) pushChat(next, event);
@@ -197,6 +229,12 @@ export const applyEvent = (state: DuelState, event: DuelEvent): DuelState => {
       }
       break;
   }
+
+  // 选标签阶段的超时结算：
+  // 事件流是"被动"的，没有定时器，所以任何事件到达时都检查一次是否已过截止时间。
+  // 客户端也会在到点时主动发一个 chat.sent/readyChanged 之类的事件来推动结算，
+  // 服务端则通过 alarm 兜底（见 worker.ts 的 choosing 处理）。
+  settleChooseTagTimeout(next, event.issuedAt);
 
   updateWinner(next, event.issuedAt);
   return next;
@@ -294,6 +332,101 @@ export const buildVote = (
   replacement
 });
 
+// ── Choose tag 模式 ────────────────────────────────────────────
+//
+// 流程：
+//   1. 建房时房主只提交难度序列（draft 里那些 Choose tag 题位的 tags 为空）
+//   2. 所有人准备好 → game.started → 进入 choosing 阶段（60 秒）
+//   3. 双方各自为"分给自己那一半题目"提交标签（tag.chosen）
+//   4. 双方都投完 或 超时 → 进入 arena
+//   5. 超时未投的队，其负责的题目视为"全集"（不限制标签）
+//
+// 哪些题属于哪一队：建房时已在 problem.chosenBy.team 里确定（同难度两题一红一蓝）。
+// chosenBy.skipped = true 的题目不参与（例如「青青青蓝蓝紫」里第一个青）。
+
+export const CHOOSE_TAG_WINDOW_MS = 60_000;
+
+/** 这个房间是否需要走选标签流程。 */
+export const problemsNeedTagChoosing = (state: DuelState): boolean =>
+  state.problems.some((problem) => problem.chosenBy && !problem.chosenBy.skipped);
+
+/** 某队负责的题号列表。 */
+export const problemsOwnedBy = (state: DuelState, team: Team): string[] =>
+  state.problems
+    .filter((problem) => problem.chosenBy && !problem.chosenBy.skipped && problem.chosenBy.team === team)
+    .map((problem) => problem.pid);
+
+/** 把一次标签提交应用到题目上，并在双方都投完后开赛。 */
+const applyTagChosen = (
+  state: DuelState,
+  team: Team,
+  actorId: string,
+  picks: Record<string, string[]>,
+  at: number,
+  drawn?: import("./tagDraw").TagDraw
+) => {
+  if (state.phase !== "choosing") return;
+  // 只有该队成员能提交
+  const player = state.players[actorId];
+  if (!player || player.team !== team) return;
+
+  const owned = new Set(problemsOwnedBy(state, team));
+  let applied = 0;
+  for (const problem of state.problems) {
+    if (!problem.chosenBy || problem.chosenBy.skipped) continue;
+    if (problem.chosenBy.team !== team) continue;
+    if (!owned.has(problem.pid)) continue;
+    const tags = picks[problem.pid];
+    if (tags === undefined) continue;
+    const replacement = drawn?.[problem.pid];
+    if (replacement) {
+      problem.pid = replacement.pid;
+      problem.title = replacement.title;
+      problem.difficulty = replacement.difficulty;
+      problem.tags = Array.isArray(replacement.tags) ? [...replacement.tags] : [];
+      problem.platform = "luogu";
+    }
+    problem.chosenBy.tags = tags.map((tag) => tag.trim()).filter(Boolean);
+    applied += 1;
+  }
+  if (!applied) return;
+
+  const chosen = new Set(state.tagChosenTeams ?? []);
+  chosen.add(team);
+  state.tagChosenTeams = [...chosen];
+  pushSystem(state, `${teamName(team)} 已提交选标签`, at);
+
+  // 双方都投完 → 开赛
+  const bothSubmitted = chosen.has("red") && chosen.has("blue");
+  if (bothSubmitted) {
+    state.phase = "arena";
+    state.startedAt = at;
+    pushSystem(state, `${matchTitle(state)} 开始`, at);
+  }
+};
+
+/** 选标签阶段超时：未提交的队其题目视为全集，然后开赛。 */
+export const settleChooseTagTimeout = (state: DuelState, at: number) => {
+  if (state.phase !== "choosing") return;
+  if (state.choosingUntil && at < state.choosingUntil) return;
+  const submitted = new Set(state.tagChosenTeams ?? []);
+  for (const problem of state.problems) {
+    if (!problem.chosenBy || problem.chosenBy.skipped) continue;
+    if (submitted.has(problem.chosenBy.team)) continue;
+    // 未提交 → 全集（空数组表示不限制标签）
+    problem.chosenBy.tags = [];
+  }
+  state.phase = "arena";
+  state.startedAt = at;
+  const missing = ["red", "blue"].filter((team) => !submitted.has(team as Team));
+  pushSystem(
+    state,
+    missing.length ? `${missing.map((team) => teamName(team as Team)).join("、")} 未提交标签，对应题目视为全集` : "选标签时间到",
+    at
+  );
+  pushSystem(state, `${matchTitle(state)} 开始`, at);
+};
+
 const configureRoom = (state: DuelState, actorId: string, problems: Problem[], at: number, rated = true, minimumDifficulty?: number) => {
   if (state.problems.length > 0 || problems.length === 0) return;
   state.hostId = state.hostId ?? actorId;
@@ -301,7 +434,14 @@ const configureRoom = (state: DuelState, actorId: string, problems: Problem[], a
   state.minimumDifficulty = Number.isFinite(minimumDifficulty)
     ? Math.max(1, Math.min(8, Number(minimumDifficulty)))
     : problemDifficultyFloor(problems);
-  state.problems = sortProblemsByDifficulty(problems);
+  // 房主在客户端已经决定了完整的题位顺序与分值（可能来自"按题位配置权重"）。
+  // 这里必须原样保留 score，不能再用 sortProblemsByDifficulty 按难度重排并重算分值，
+  // 否则客户端的权重配置会被服务端整体覆盖。
+  // 仅在题目缺少合法 score 时才回退到按难度排序的默认分配。
+  const hasExplicitScores = problems.every((problem) => Number.isFinite(problem.score) && problem.score > 0);
+  state.problems = hasExplicitScores
+    ? problems.map((problem) => ({ ...problem }))
+    : sortProblemsByDifficulty(problems);
   pushSystem(state, `房间题目已生成，共 ${problems.length} 题`, at);
 };
 
@@ -364,8 +504,8 @@ const leavePlayer = (state: DuelState, actorId: string, at: number) => {
     delete vote.rejections[actorId];
     settleVote(state, vote, at);
   }
-  // 对方整队无人 -> 我方直接胜利
-  if (state.phase === "arena") {
+  // 对方整队无人 -> 我方直接胜利（choosing 阶段同样适用，避免无人对局继续开赛）
+  if (state.phase === "arena" || state.phase === "choosing") {
     const reds = Object.values(state.players).filter((entry) => entry.team === "red").length;
     const blues = Object.values(state.players).filter((entry) => entry.team === "blue").length;
     if (reds > 0 && blues === 0) {
@@ -576,6 +716,12 @@ const openVote = (
         ? vote.team === voteInput.team
         : true
   ))) return;
+  // 已被抢下的题不允许换题：换掉会让该题已产生的得分凭空消失，比分与胜负线失真。
+  // 删题仍然允许（删题是"移除这题及其得分"，语义一致）。
+  if (voteInput.kind === "replace-problem" && voteInput.targetPid) {
+    const target = state.problems.find((problem) => problem.pid === voteInput.targetPid);
+    if (target?.solvedBy) return;
+  }
   const vote: Vote = {
     ...voteInput,
     approvals: { [actorId]: true },
@@ -616,11 +762,21 @@ const settleVote = (state: DuelState, vote: Vote, at: number) => {
   vote.status = "passed";
   if (vote.kind === "replace-problem" && vote.targetPid && vote.replacement) {
     const replacement = vote.replacement;
-    state.problems = sortProblemsByDifficulty(state.problems.map((p) => (p.pid === vote.targetPid ? { ...replacement } : p)));
+    // 保留被替换题目的位置与分数：换题只换题面，不动这题的分值和既有比分。
+    const target = state.problems.find((problem) => problem.pid === vote.targetPid);
+    if (target?.solvedBy) {
+      vote.status = "cancelled";
+      pushSystem(state, `${vote.targetPid} 已被抢下，换题投票已取消`, at);
+      return;
+    }
+    const anchored: Problem = { ...replacement, score: target?.score ?? replacement.score };
+    // 不重排、不重算分数——比赛进行中题目顺序与分值必须保持稳定。
+    state.problems = state.problems.map((problem) => (problem.pid === vote.targetPid ? anchored : problem));
     pushSystem(state, `${vote.targetPid} 已更换为 ${replacement.pid}`, at);
   }
   if (vote.kind === "delete-problem" && vote.targetPid) {
-    state.problems = sortProblemsByDifficulty(state.problems.filter((p) => p.pid !== vote.targetPid));
+    // 删题同理：只移除该题，其余题目的分数与顺序保持不变。
+    state.problems = state.problems.filter((problem) => problem.pid !== vote.targetPid);
     pushSystem(state, `${vote.targetPid} 已删除`, at);
   }
   if (vote.kind === "draw") {
@@ -698,6 +854,7 @@ const cloneState = (state: DuelState): DuelState => ({
   players: Object.fromEntries(Object.entries(state.players).map(([id, p]) => [id, { ...p }])),
   problems: state.problems.map((problem) => ({
     ...problem,
+    chosenBy: problem.chosenBy ? { ...problem.chosenBy, tags: [...problem.chosenBy.tags] } : undefined,
     solvedBy: problem.solvedBy ? { ...problem.solvedBy } : undefined
   })),
   chats: [...state.chats],
