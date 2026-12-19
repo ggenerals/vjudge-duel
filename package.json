@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "VJudge Duel",
   "scripts": {
+    "test": "node --test tests/*.test.mjs",
     "dev": "npm run build && wrangler dev --port 7860",
     "vite:dev": "vite --host 127.0.0.1",
     "build": "tsc && vite build",

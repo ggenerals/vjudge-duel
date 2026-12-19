@@ -1,5 +1,8 @@
 /// <reference types="@cloudflare/workers-types" />
 
+import voteBank from "../bank_luogu_slim.json";
+import { LUOGU_BANK_FORMAT, slimLuoguNdjsonStream } from "./luoguBank";
+import { resolveTagVote } from "./tagDraw";
 import { DurableObject } from "cloudflare:workers";
 import { applyEvent, applyEvents, canStart, createInitialState, isAdminName, isTeam, privateChatViolation } from "./domain";
 import type { DuelEvent, FeedRecord, Problem, SignedEnvelope } from "./types";
@@ -316,6 +319,19 @@ export class DuelRoom extends DurableObject<Env> {
     if (event.roomId !== "global" && this.cachedState.problems.length === 0 && event.type !== "room.configured") {
       throw new Error("房间尚未完成题目配置");
     }
+    if (this.cachedState.phase === "choosing" && this.cachedState.choosingUntil && Date.now() < this.cachedState.choosingUntil && event.issuedAt >= this.cachedState.choosingUntil) {
+      throw new Error("本机时间偏差较大，请校准系统时间后重试");
+    }
+    if (event.type === "tag.chosen") {
+      const state = this.cachedState;
+      if (state.phase !== "choosing" || Date.now() >= (state.choosingUntil ?? 0)) throw new Error("选标签时间已结束");
+      if (!isTeam(event.team) || state.players[event.actorId]?.team !== event.team) throw new Error("只能为本队提交标签");
+      if (state.tagChosenTeams?.includes(event.team)) throw new Error("本队已提交标签");
+      const expected = resolveTagVote(state.problems, event.team, event.picks, voteBank, event.roomId);
+      if (stableStringify(expected) !== stableStringify(event.drawn ?? {})) {
+        throw new Error("候选题目已更新，请重新提交标签");
+      }
+    }
     if (event.type === "chat.sent" && event.visibility === "team") {
       const violation = privateChatViolation(event.text);
       if (violation) throw new Error(violation);
@@ -331,7 +347,7 @@ export class DuelRoom extends DurableObject<Env> {
     if (event.type === "player.teamChanged" && this.cachedState.phase !== "lobby") {
       throw new Error("比赛开始后不能切换队伍");
     }
-    if (event.type === "room.closed" && this.cachedState.phase === "arena" && !adminNames.has(normalizeName(event.actorName))) {
+    if (event.type === "room.closed" && (this.cachedState.phase === "arena" || this.cachedState.phase === "choosing") && !adminNames.has(normalizeName(event.actorName))) {
       throw new Error("比赛开始后只有管理员可以关闭房间");
     }
     if ((event.type === "room.muted" || event.type === "room.unmuted") && event.roomId !== "global") {
@@ -369,7 +385,8 @@ export class DuelRoom extends DurableObject<Env> {
     const previousDirectoryFingerprint = directoryFingerprint(this.cachedState);
     const previousLastEnvelope = this.eventsCache![this.eventsCache!.length - 1];
 
-    if (event.type === "room.configured" && (isLowDifficultyRoom(event.problems) || Number(event.minimumDifficulty) <= 2)) {
+    // 低难度房间限制仅按实际题目难度判断，避免题位模式下误用默认 minimumDifficulty。
+    if (event.type === "room.configured" && isLowDifficultyRoom(event.problems)) {
       const hostName = event.hostName?.trim() || "";
       if (!hostName) throw new Error("无法确认房主身份");
       const limiter = this.env.DUEL_ROOM.getByName(`__low-room-limit:${normalizeName(hostName)}`);
@@ -413,7 +430,7 @@ export class DuelRoom extends DurableObject<Env> {
       await this.detectCheatAndReport(event);
     }
     // 记录比赛开始的服务器时间，供 detectCheatAndReport 跨时钟稳健地计算 elapsed。
-    if (event.roomId !== "global" && event.type === "game.started" && this.cachedState.phase === "arena") {
+    if (event.roomId !== "global" && previousPhase !== "arena" && this.cachedState.phase === "arena") {
       this.matchStartServerMs = Date.now();
     }
     // 比赛进行中（arena）管理员手动封禁 => 直接取消对决（close reason 附带被封禁者姓名，
@@ -450,6 +467,8 @@ export class DuelRoom extends DurableObject<Env> {
     if (event.roomId !== "global") {
       if (this.cachedState.phase === "lobby" && event.type === "room.configured") {
         await this.ctx.storage.setAlarm((this.firstEvent?.issuedAt ?? event.issuedAt) + 10 * 60_000);
+      } else if (this.cachedState.phase === "choosing" && this.cachedState.choosingUntil) {
+        await this.ctx.storage.setAlarm(this.cachedState.choosingUntil + 500);
       } else if (this.cachedState.phase !== "lobby") {
         await this.ctx.storage.deleteAlarm();
       }
@@ -566,7 +585,30 @@ export class DuelRoom extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(Date.now() + DIRECTORY_PRUNE_INTERVAL_MS);
       return;
     }
+    // Choose tag 阶段到点：主动写入系统事件推进到 arena，避免双方均未提交时卡在 choosing。
+    if (this.cachedState.phase === "choosing" && this.cachedState.choosingUntil) {
+      if (Date.now() >= this.cachedState.choosingUntil) {
+        await this.settleChoosingTimeout();
+      } else {
+        await this.ctx.storage.setAlarm(this.cachedState.choosingUntil + 500);
+      }
+      return;
+    }
     await this.expireStaleLobby();
+  }
+
+  private async settleChoosingTimeout(): Promise<void> {
+    this.hydrateEvents();
+    if (this.cachedState.phase !== "choosing") return;
+    const at = this.cachedState.choosingUntil ?? Date.now();
+    const envelope = await systemChatEnvelope(
+      this.cachedState.roomId,
+      this.cachedState.lamport + 1,
+      at + 1,
+      "选标签时间到，未提交的队伍其题目视为全集"
+    );
+    const saved = await this.acceptEnvelope(envelope);
+    if (saved) this.broadcast({ type: "event", envelope });
   }
 
   // 全局 moderation 房间会持续累积 player.joined（旁观者进入大厅）、chat.sent（大厅聊天）等临时事件。
@@ -840,8 +882,17 @@ export class DuelRoom extends DurableObject<Env> {
     const existing = this.ctx.storage.sql
       .exec<{ room_id: string; updated_at: number }>("SELECT room_id, updated_at FROM active_players WHERE name_key = ? LIMIT 1", nameKey)
       .toArray()[0];
-    if (existing && existing.room_id !== roomId && Date.now() - existing.updated_at < 24 * 60 * 60 * 1000) {
-      return Response.json({ ok: false, roomId: existing.room_id }, { status: 409 });
+    if (existing && existing.room_id !== roomId) {
+      const stale = Date.now() - existing.updated_at >= 24 * 60 * 60 * 1000;
+      if (stale) {
+        this.ctx.storage.sql.exec("DELETE FROM active_players WHERE name_key = ?", nameKey);
+      } else {
+        const stillBlocking = this.isRoomStillActive(existing.room_id);
+        if (stillBlocking) {
+          return Response.json({ ok: false, roomId: existing.room_id }, { status: 409 });
+        }
+        this.ctx.storage.sql.exec("DELETE FROM active_players WHERE name_key = ?", nameKey);
+      }
     }
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO active_players (name_key, room_id, updated_at) VALUES (?, ?, ?)",
@@ -850,6 +901,15 @@ export class DuelRoom extends DurableObject<Env> {
       Date.now()
     );
     return Response.json({ ok: true });
+  }
+
+  private isRoomStillActive(roomId: string): boolean {
+    if (!roomId || roomId === "__directory") return false;
+    this.hydrateDirectory();
+    const listing = this.listingsCache?.get(roomId);
+    if (!listing) return false;
+    // RoomListing.status 将 choosing 映射为 lobby，因此活跃判断覆盖 arena 与 lobby。
+    return listing.status === "arena" || listing.status === "lobby";
   }
 
   private handleUsers(request: Request): Response {
@@ -2085,19 +2145,37 @@ const problemBankCacheSeconds = 30 * 24 * 60 * 60;
 const proxyProblemBank = async (request: Request, source: ProblemBankSource, ctx: ExecutionContext): Promise<Response> => {
   try {
     const cacheUrl = new URL(request.url);
-    cacheUrl.search = "";
+    cacheUrl.search = source === "luogu" ? `?format=${LUOGU_BANK_FORMAT}` : "";
     const cacheKey = new Request(cacheUrl.toString(), { method: "GET" });
     const cache = (caches as CacheStorage & { default: Cache }).default;
     const cached = await cache.match(cacheKey);
-    if (cached) return cached;
+    if (cached && (source !== "luogu" || cached.headers.get("x-duel-bank-format") === LUOGU_BANK_FORMAT)) {
+      return cached;
+    }
 
     const config = problemBankSources[source];
     const upstream = await fetchExternalWith403Fallback(config.url, {
       headers: { accept: config.accept },
-      cf: { cacheEverything: true, cacheTtl: problemBankCacheSeconds },
+      ...(source === "luogu" ? {} : { cf: { cacheEverything: true, cacheTtl: problemBankCacheSeconds } }),
       signal: AbortSignal.timeout(300_000)
     });
     if (!upstream.ok) return jsonError(`${source} problem bank upstream returned ${upstream.status}`, 502);
+
+    if (source === "luogu") {
+      if (!upstream.body) return jsonError("luogu problem bank upstream returned empty body", 502);
+      const items = await slimLuoguNdjsonStream(upstream.body);
+      if (!items.length) return jsonError("luogu problem bank upstream returned no valid problems", 502);
+      const response = new Response(JSON.stringify(items), {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": `public, max-age=${problemBankCacheSeconds}, s-maxage=${problemBankCacheSeconds}`,
+          "x-duel-bank-format": LUOGU_BANK_FORMAT
+        }
+      });
+      ctx.waitUntil(cache.put(cacheKey, response.clone()));
+      return response;
+    }
 
     const headers = new Headers(upstream.headers);
     headers.set("cache-control", `public, max-age=${problemBankCacheSeconds}, s-maxage=${problemBankCacheSeconds}`);
@@ -2468,6 +2546,25 @@ const systemStartEnvelope = async (roomId: string, lamport: number, issuedAt: nu
     id: crypto.randomUUID(),
     lamport,
     issuedAt
+  };
+  const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, textBytes(stableStringify(event)));
+  return { publicKey, event, signature: btoa(String.fromCharCode(...new Uint8Array(signature))) };
+};
+
+// 系统聊天事件：用于服务端主动推进状态（如 Choose tag 超时结算）。
+const systemChatEnvelope = async (roomId: string, lamport: number, issuedAt: number, text: string): Promise<SignedEnvelope> => {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const publicKey = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  const actorId = await keyId(publicKey);
+  const event: DuelEvent = {
+    type: "chat.sent",
+    roomId,
+    actorId,
+    id: crypto.randomUUID(),
+    lamport,
+    issuedAt,
+    text,
+    visibility: "all"
   };
   const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, textBytes(stableStringify(event)));
   return { publicKey, event, signature: btoa(String.fromCharCode(...new Uint8Array(signature))) };

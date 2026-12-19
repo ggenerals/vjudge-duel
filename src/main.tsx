@@ -75,7 +75,31 @@ import {
   winThreshold
 } from "./domain";
 import { createIdentity, loadIdentity, renameIdentity, signEvent, verifyEnvelope, type LocalIdentity } from "./identity";
-import { cachedProblemCount, defaultRatios, difficultyMeta, parseCustomProblems, pickProblems, pickReplacementProblem, platformLabel, type DifficultyLevel, type PlatformRatios, type ProblemPlatform } from "./problemPicker";
+import { mountTagPicker } from "./tagPicker";
+import { resolveTagVote } from "./tagDraw";
+import {
+  loadSlotBank,
+  buildChooseTagSlots,
+  buildRecommendedSlots,
+  cachedProblemCount,
+  defaultRatios,
+  difficultyMeta,
+  inferPlatformFromPid,
+  parseCustomProblems,
+  parseDifficultySequence,
+  pickProblemsBySlots,
+  pickReplacementProblem,
+  platformLabel,
+  RECOMMENDED_WEIGHTS,
+  recommendedScoresOf,
+  searchAllPlatformProblems,
+  validateChooseTagConfig,
+  weightedScores,
+  type DifficultyLevel,
+  type PlatformRatios,
+  type ProblemPlatform,
+  type ProblemSlot
+} from "./problemPicker";
 import { loadVJudgeSession, logoutVJudgeSession, verifyVJudgeLogin, type VJudgeLoginMethod, type VJudgeSession } from "./oauth";
 import { allowServerRequest, clearRoomDraft, directoryWebSocketUrl, fetchExamStatus, fetchLowRoomAvailability, fetchRooms, fetchSnapshot, fetchUserRecord, fetchUsers, passExamServer, publishEnvelope, roomWebSocketUrl, saveUserRecord, setServerRequestWarningHandler, updateUserRating, type RoomListing, type ServerMessage, type UserRecord } from "./realtimeStore";
 import { fetchVJudgeRecords } from "./vjudge";
@@ -87,6 +111,15 @@ if (!app) throw new Error("Missing #app");
 
 type BootPhase = "loading" | "auth-error" | "ready";
 type ViewMode = "home" | "room" | "profile" | "admin" | "exam" | "tickets";
+
+/** 转义 HTML 特殊字符，用于把题库里的标题/标签安全插入 innerHTML 模板。 */
+const escapeHtml = (value: string): string =>
+  value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 
 function profileNameFromPath(): string {
   const match = decodeURIComponent(location.pathname).match(/^\/user\/([^/]+)\/?$/);
@@ -162,7 +195,7 @@ let schoolVerificationCode = "";
 let creatingRoom = false;
 let joiningRoom = false;
 let recoveringRoomSetup = false;
-let pendingRoomSetup: { roomId: string; secret: string; count: number; customProblems: Problem[]; rated: boolean; difficultyLow: DifficultyLevel; difficultyHigh: DifficultyLevel; ratios: PlatformRatios } | null = null;
+let pendingRoomSetup: { roomId: string; secret: string; count: number; customProblems: Problem[]; rated: boolean; slotDraft: ProblemSlot[] } | null = null;
 let loginSubmitting = false;
 const adminBusy = new Set<string>();
 const judgingProblems = new Set<string>();
@@ -217,9 +250,17 @@ const draft = {
   chat: "",
   roomCount: 9,
   customProblems: "",
+  roomMode: "recommend" as "manual" | "recommend" | "choose",
+  recommendSequence: "青青青蓝蓝紫紫",
+  chooseTagLevels: [] as DifficultyLevel[],
+  chooseTagRed: "",
+  chooseTagBlue: "",
   difficultyLow: 1 as DifficultyLevel,
   difficultyHigh: 3 as DifficultyLevel,
   ratios: { ...defaultRatios } as PlatformRatios,
+  slotConfigEnabled: true,
+  slotDraft: [] as ProblemSlot[],
+  tagPicks: {} as Record<string, string[]>,
   unrated: false,
   pickerStatus: "",
   closeReason: "房主关闭房间",
@@ -428,7 +469,7 @@ const boot = async () => {
     notify();
   });
   clockTimer ??= window.setInterval(() => {
-    if ((mode === "room" && state.phase === "arena") || temporaryBanUntil > Date.now() || temporaryMuteUntil > Date.now()) notify();
+    if ((mode === "room" && (state.phase === "arena" || state.phase === "choosing")) || temporaryBanUntil > Date.now() || temporaryMuteUntil > Date.now()) notify();
   }, 1_000);
   syncTimer ??= window.setInterval(() => void periodicSync(), 60_000);
   heartbeatTimer ??= window.setInterval(() => {
@@ -571,7 +612,9 @@ const enterFromHash = async () => {
     return;
   }
   if (profileName && adminRequested) draft.adminSearch = profileName;
-  roomId = params.get("room") || "global";
+  const nextRoomId = params.get("room") || "global";
+  if (roomId !== nextRoomId) draft.tagPicks = {};
+  roomId = nextRoomId;
   roomSecret = params.get("secret") || (roomId === "global" ? "public-lobby" : "public-room");
   mode = adminRequested && isAdmin() ? "admin" : roomId === "global" ? "home" : "room";
   closeSocket();
@@ -1666,37 +1709,74 @@ const baseEvent = <T extends DuelEvent["type"]>(type: T) => ({
 
 type RoomDialogValues = {
   count: number;
-  difficultyLow: DifficultyLevel;
-  difficultyHigh: DifficultyLevel;
-  ratios: PlatformRatios;
+  roomMode: "manual" | "recommend" | "choose";
+  recommendSequence: string;
+  chooseTagLevels: DifficultyLevel[];
+  chooseTagRed: string;
+  chooseTagBlue: string;
   customProblems: string;
+  slotConfigEnabled: boolean;
+  slotDraft: ProblemSlot[];
   unrated: boolean;
 };
 
 const openCreateRoomDialog = async () => {
   if (creatingRoom) return;
+  let workingSlots: ProblemSlot[] = draft.slotDraft.map((slot) => ({ ...slot, tags: [...slot.tags] }));
   const difficultyOptions = difficultyMeta.map((item) => `<option value="${item.value}" data-difficulty="${item.value}" style="--difficulty-color:${item.color}">${item.label}</option>`).join("");
   const result = await Swal.fire<RoomDialogValues>({
     title: "生成房间",
     html: `
       <div class="room-builder-dialog">
+        <div class="room-builder-mode">
+          <label class="room-builder-mode-item"><input type="radio" name="room-mode" id="room-mode-recommend" value="recommend" checked><span>推荐模式<small>只填难度序列，权重自动分配</small></span></label>
+          <label class="room-builder-mode-item"><input type="radio" name="room-mode" id="room-mode-manual" value="manual"><span>手动配置<small>逐题设定难度 / 权重 / 标签</small></span></label>
+          <label class="room-builder-mode-item"><input type="radio" name="room-mode" id="room-mode-choose" value="choose"><span>Choose tag<small>至少 2 题，双方各选一半标签</small></span></label>
+        </div>
+
+        <div id="room-builder-recommend-panel" class="room-builder-recommend">
+          <div class="room-builder-slots-head">
+            <strong>难度序列</strong>
+            <small>直接写想要的难度，如「青青青蓝蓝紫紫」或「5,5,5,6,6,7,7」。权重按难度自动分配：红橙黄 0.5 / 绿 1 / 青 1.5 / 蓝 2.5 / 紫 4 / 黑 6</small>
+          </div>
+          <input id="room-builder-recommend-input" class="recommend-input" placeholder="青青青蓝蓝紫紫" autocomplete="off">
+          <div id="room-builder-recommend-preview" class="recommend-preview"></div>
+        </div>
+
         <label><span>题目数量</span><input id="room-builder-count" type="number" min="1" max="21"></label>
-        <div class="room-builder-difficulties">
-          <label><span>最低难度</span><select id="room-builder-low" class="difficulty-select">${difficultyOptions}</select></label>
-          <label><span>最高难度</span><select id="room-builder-high" class="difficulty-select">${difficultyOptions}</select></label>
-        </div>
-        <div class="room-builder-oj">
-          <strong>题目来源 <small>默认 2 : 1 : 1</small></strong>
-          ${(["luogu", "codeforces", "atcoder"] as ProblemPlatform[]).map((platform) => `
-            <div class="room-builder-oj-row">
-              <input id="room-builder-${platform}-enabled" type="checkbox">
-              <label for="room-builder-${platform}-enabled">${platformLabel(platform)}</label>
-              <input id="room-builder-${platform}-weight" type="number" min="1" max="20" aria-label="${platformLabel(platform)} 权重">
-            </div>
-          `).join("")}
-        </div>
-        <label><span>自定义题目 <small>填写后强制 UNR</small></span><textarea id="room-builder-custom" rows="4" placeholder="每行一个题目；留空则随机抽题"></textarea></label>
+        <label><span>自定义题目 <small>填写后强制 UNR</small></span><textarea id="room-builder-custom" rows="3" placeholder="每行一个题目；留空则随机抽题"></textarea></label>
         <label class="room-builder-unrated"><input id="room-builder-unrated" type="checkbox"><span>UNR 休闲模式</span></label>
+
+        <div id="room-builder-slot-panel" class="room-builder-slots">
+          <div class="room-builder-slots-head">
+            <strong>题位配置</strong>
+            <small>每题独立设定难度与权重；标签不选即「全 Tag」；填了钦定题号就直接用那道题；权重越高该题分值越高</small>
+          </div>
+          <div class="room-slot-legend" aria-hidden="true">
+            <span>#</span>
+            <span>难度</span>
+            <span>权重</span>
+            <span>钦定题号</span>
+            <span>标签（不选=全 Tag）</span>
+          </div>
+          <div id="room-builder-slot-rows"></div>
+          <div class="room-builder-slots-actions">
+            <button type="button" id="room-builder-slot-add">＋ 增加题位</button>
+            <button type="button" id="room-builder-slot-reset">恢复默认</button>
+          </div>
+        </div>
+
+        <div id="room-builder-choose-panel" class="room-builder-choose" hidden>
+          <div class="room-builder-slots-head">
+            <strong>Choose tag 配置</strong>
+            <small>总题数至少 2 题；偶数题全部参与投票（红蓝各半），奇数题则第 1 题不参与投票，其余题红蓝各半。<b>标签在开局后由双方投票决定（限时 60 秒）</b>，未提交则视为全集。</small>
+          </div>
+          <label><span>每种难度出现几次 <small>总题数至少 2 题，例如选 2 表示该难度出 2 题（红蓝各 1 题）</small></span>
+            <div id="room-builder-choose-levels" class="choose-levels"></div>
+          </label>
+          <small id="room-builder-choose-hint" class="room-builder-choose-hint"></small>
+        </div>
+
         <small class="room-builder-cache">本地题库缓存 ${cachedProblemCount()} 条</small>
       </div>
     `,
@@ -1707,48 +1787,397 @@ const openCreateRoomDialog = async () => {
     customClass: { popup: "duel-swal room-builder-swal", confirmButton: "duel-swal-confirm", cancelButton: "duel-swal-cancel" },
     didOpen: (popup) => {
       const count = popup.querySelector<HTMLInputElement>("#room-builder-count")!;
-      const low = popup.querySelector("#room-builder-low");
-      const high = popup.querySelector("#room-builder-high");
       const custom = popup.querySelector<HTMLTextAreaElement>("#room-builder-custom")!;
       const unrated = popup.querySelector<HTMLInputElement>("#room-builder-unrated")!;
-      if (!(low instanceof HTMLSelectElement) || !(high instanceof HTMLSelectElement)) return;
+      const modeManual = popup.querySelector<HTMLInputElement>("#room-mode-manual")!;
+      const modeChoose = popup.querySelector<HTMLInputElement>("#room-mode-choose")!;
+      const modeRecommend = popup.querySelector<HTMLInputElement>("#room-mode-recommend")!;
+      const recommendPanel = popup.querySelector<HTMLDivElement>("#room-builder-recommend-panel")!;
+      const recommendInput = popup.querySelector<HTMLInputElement>("#room-builder-recommend-input")!;
+      const recommendPreview = popup.querySelector<HTMLDivElement>("#room-builder-recommend-preview")!;
+      const slotPanel = popup.querySelector<HTMLDivElement>("#room-builder-slot-panel")!;
+      const choosePanel = popup.querySelector<HTMLDivElement>("#room-builder-choose-panel")!;
+      const slotRows = popup.querySelector<HTMLDivElement>("#room-builder-slot-rows")!;
+      const chooseLevels = popup.querySelector<HTMLDivElement>("#room-builder-choose-levels")!;
+      const chooseHint = popup.querySelector<HTMLElement>("#room-builder-choose-hint")!;
+
       count.value = String(draft.roomCount);
-      low.value = String(draft.difficultyLow);
-      high.value = String(draft.difficultyHigh);
       custom.value = draft.customProblems;
       unrated.checked = draft.unrated;
-      const ratioInputs = (["luogu", "codeforces", "atcoder"] as ProblemPlatform[]).map((platform) => {
-        const enabled = popup.querySelector<HTMLInputElement>(`#room-builder-${platform}-enabled`)!;
-        const weight = popup.querySelector<HTMLInputElement>(`#room-builder-${platform}-weight`)!;
-        enabled.checked = draft.ratios[platform] > 0;
-        weight.value = String(draft.ratios[platform] || defaultRatios[platform]);
-        enabled.addEventListener("input", () => { weight.disabled = !enabled.checked || Boolean(custom.value.trim()); });
-        return { enabled, weight };
-      });
+      modeChoose.checked = draft.roomMode === "choose";
+      modeManual.checked = draft.roomMode === "manual";
+      modeRecommend.checked = draft.roomMode === "recommend" || !draft.roomMode;
+      recommendInput.value = draft.recommendSequence ?? "青青青蓝蓝紫";
+
+      const paintRecommendPreview = () => {
+        const parsed = parseDifficultySequence(recommendInput.value);
+        if (parsed.error) {
+          recommendPreview.innerHTML = `<span class="recommend-error">${escapeHtml(parsed.error)}</span>`;
+          return;
+        }
+        const levels = parsed.levels;
+        const scores = recommendedScoresOf(levels);
+        const total = scores.reduce((s, v) => s + v, 0);
+        const rawHalf = Math.ceil(total / 2);
+        const ending = rawHalf % 100;
+        const threshold = ending === 25 ? rawHalf + 25 : ending === 75 ? rawHalf - 25 : rawHalf;
+        const rows = levels.map((level, index) => {
+          const meta = difficultyMeta.find((item) => item.value === level)!;
+          return `<span class="recommend-chip" style="--difficulty-color:${meta.color}">${meta.short}<em>${RECOMMENDED_WEIGHTS[level]}→${scores[index]}分</em></span>`;
+        }).join("");
+        recommendPreview.innerHTML = `
+          <div class="recommend-chips">${rows}</div>
+          <div class="recommend-stats">共 <b>${levels.length}</b> 题 · 总分 <b>${total}</b> · 胜利线 <b>${threshold}</b></div>
+        `;
+        count.value = String(levels.length);
+      };
+      recommendInput.addEventListener("input", paintRecommendPreview);
+
+      const describeChooseSummary = (total: number): string => {
+        if (!total) return "请至少给一个难度设置题数";
+        if (total < 2) return "至少需要 2 道题";
+        if (total % 2 === 0) {
+          return `共 ${total} 题，全部参与投票，红蓝各 ${total / 2} 题`;
+        }
+        const each = (total - 1) / 2;
+        return `共 ${total} 题（奇数），第 1 题不参与投票，其余 ${total - 1} 题红蓝各 ${each} 题`;
+      };
+
+      const chooseCounts = new Map<DifficultyLevel, number>();
+      for (const level of draft.chooseTagLevels ?? []) {
+        chooseCounts.set(level, (chooseCounts.get(level) ?? 0) + 1);
+      }
+      const renderChooseLevels = () => {
+        chooseLevels.innerHTML = difficultyMeta.map((meta) => {
+          const n = chooseCounts.get(meta.value) ?? 0;
+          return `
+            <div class="choose-level-row" data-level="${meta.value}">
+              <span class="choose-level-name" style="--difficulty-color:${meta.color}">${meta.short}</span>
+              <input class="choose-level-input" type="number" min="0" max="10" value="${n}" data-level="${meta.value}">
+            </div>`;
+        }).join("");
+        Array.from(chooseLevels.querySelectorAll(".choose-level-input") as unknown as ArrayLike<Element>)
+          .forEach((el) => {
+            const input = el as unknown as HTMLInputElement;
+            input.addEventListener("input", () => {
+              const level = Number(input.dataset.level) as DifficultyLevel;
+              const rawValue = Number(input.value);
+              const value = Number.isFinite(rawValue) ? Math.max(0, Math.min(10, Math.floor(rawValue))) : 0;
+              if (input.value !== "" && Number(input.value) !== value) input.value = String(value);
+              if (value) chooseCounts.set(level, value);
+              else chooseCounts.delete(level);
+              const total = [...chooseCounts.values()].reduce((s, v) => s + v, 0);
+              count.value = String(total || 0);
+              chooseHint.textContent = describeChooseSummary(total);
+            });
+          });
+      };
+      renderChooseLevels();
+
+      const syncMode = () => {
+        const usingCustom = Boolean(custom.value.trim());
+        const choose = modeChoose.checked;
+        const recommend = modeRecommend.checked;
+        slotPanel.hidden = usingCustom || choose || recommend;
+        choosePanel.hidden = usingCustom || !choose;
+        recommendPanel.hidden = usingCustom || !recommend;
+        count.disabled = usingCustom || choose || recommend;
+        if (recommend) {
+          paintRecommendPreview();
+        } else if (choose) {
+          const total = [...chooseCounts.values()].reduce((s, v) => s + v, 0);
+          if (total) count.value = String(total);
+          chooseHint.textContent = describeChooseSummary(total);
+        } else if (!usingCustom) {
+          slotRows.hidden = false;
+          renderSlotRows();
+        }
+      };
+      modeManual.addEventListener("input", syncMode);
+      modeChoose.addEventListener("input", syncMode);
+      modeRecommend.addEventListener("input", syncMode);
+
+      const syncCustom = () => {
+        const usingCustom = Boolean(custom.value.trim());
+        const customCount = parseCustomProblems(custom.value).length;
+        if (customCount) count.value = String(customCount);
+        unrated.checked = usingCustom || draft.unrated;
+        unrated.disabled = usingCustom;
+        modeManual.disabled = usingCustom;
+        modeChoose.disabled = usingCustom;
+        modeRecommend.disabled = usingCustom;
+        syncMode();
+      };
+      custom.addEventListener("input", syncCustom);
+
       const paintDifficulty = (select: HTMLSelectElement) => {
         const color = difficultyMeta.find((item) => item.value === Number(select.value))?.color ?? "var(--text)";
         select.dataset.difficulty = select.value;
         select.style.setProperty("--difficulty-color", color);
       };
-      const syncCustom = () => {
-        const usingCustom = Boolean(custom.value.trim());
-        const customCount = parseCustomProblems(custom.value).length;
-        if (customCount) count.value = String(customCount);
-        count.disabled = usingCustom;
-        low.disabled = usingCustom;
-        high.disabled = usingCustom;
-        ratioInputs.forEach(({ enabled, weight }) => {
-          enabled.disabled = usingCustom;
-          weight.disabled = usingCustom || !enabled.checked;
-        });
-        unrated.checked = usingCustom || draft.unrated;
-        unrated.disabled = usingCustom;
+
+      const defaultSlot = (index: number): ProblemSlot => ({
+        difficulty: undefined,
+        tags: [],
+        tagMode: "any",
+        weight: 1 + index
+      });
+
+      let slotBackup: ProblemSlot[] = [];
+      const ensureSlots = (total: number) => {
+        if (workingSlots.length > total) {
+          slotBackup = workingSlots.slice(total);
+        } else if (workingSlots.length < total && slotBackup.length) {
+          const need = total - workingSlots.length;
+          workingSlots.push(...slotBackup.slice(0, need));
+          slotBackup = slotBackup.slice(need);
+        }
+        while (workingSlots.length < total) workingSlots.push(defaultSlot(workingSlots.length));
+        if (workingSlots.length > total) workingSlots = workingSlots.slice(0, total);
       };
-      low.addEventListener("input", () => paintDifficulty(low));
-      high.addEventListener("input", () => paintDifficulty(high));
-      custom.addEventListener("input", syncCustom);
-      paintDifficulty(low);
-      paintDifficulty(high);
+
+      let activeProblemPickerSlot = -1;
+      let activeTagPickerSlot = -1;
+
+      const openProblemPicker = (slotIndex: number) => {
+        activeProblemPickerSlot = slotIndex;
+        activeTagPickerSlot = -1;
+        renderSlotRows();
+        requestAnimationFrame(() => {
+          const input = slotRows.querySelector("#pp-search") as unknown as HTMLInputElement | null;
+          input?.focus();
+        });
+      };
+
+      const closeProblemPicker = () => {
+        activeProblemPickerSlot = -1;
+        renderSlotRows();
+      };
+
+      const mountProblemPicker = (host: HTMLElement, slotIndex: number) => {
+        const search = host.querySelector("#pp-search") as unknown as HTMLInputElement;
+        const results = host.querySelector("#pp-results") as unknown as HTMLDivElement;
+        const hint = host.querySelector("#pp-hint") as unknown as HTMLDivElement;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let searchSeq = 0;
+        const currentPid = (workingSlots[slotIndex].pinnedPid ?? "").trim();
+
+        const choose = (pid: string, platform?: ProblemPlatform) => {
+          workingSlots[slotIndex].pinnedPid = pid;
+          workingSlots[slotIndex].pinnedPlatform = platform ?? inferPlatformFromPid(pid);
+          activeProblemPickerSlot = -1;
+          renderSlotRows();
+        };
+
+        const run = async () => {
+          const reqId = ++searchSeq;
+          hint.textContent = "正在搜索…";
+          try {
+            const enabled = (["luogu", "codeforces", "atcoder"] as ProblemPlatform[])
+              .filter((platform) => draft.ratios[platform] > 0);
+            const items = await searchAllPlatformProblems(
+              search.value,
+              enabled.length ? enabled : ["luogu"],
+              40
+            );
+            if (reqId !== searchSeq) return;
+            if (!items.length) {
+              results.innerHTML = "";
+              hint.textContent = "没有找到匹配的题目";
+              return;
+            }
+            hint.textContent = `共 ${items.length} 条结果，点击即可钦定`;
+            results.innerHTML = items.map((item) => `
+              <button type="button" class="pp-item${item.pid === currentPid ? " current" : ""}" data-pid="${escapeHtml(item.pid)}" data-platform="${escapeHtml(item.platform)}">
+                <code>${escapeHtml(item.pid)}</code>
+                <span class="pp-title">${escapeHtml(item.title.slice(0, 60))}</span>
+                <span class="pp-diff" data-difficulty="${item.difficulty}" style="--difficulty-color:${difficultyMeta.find((d) => d.value === item.difficulty)?.color ?? "var(--text)"}">${difficultyMeta.find((d) => d.value === item.difficulty)?.short ?? item.difficulty}</span>
+              </button>
+            `).join("");
+            Array.from(results.querySelectorAll(".pp-item") as unknown as ArrayLike<Element>).forEach((el) => {
+              const button = el as unknown as HTMLButtonElement;
+              button.addEventListener("click", () => choose(button.dataset.pid ?? "", button.dataset.platform as ProblemPlatform | undefined));
+            });
+          } catch (error) {
+            if (reqId !== searchSeq) return;
+            hint.textContent = error instanceof Error ? error.message : "题库加载失败";
+          }
+        };
+
+        search.addEventListener("input", () => {
+          clearTimeout(timer);
+          timer = setTimeout(() => void run(), 220);
+        });
+        void run();
+      };
+
+      const closeTagPicker = () => {
+        activeTagPickerSlot = -1;
+        renderSlotRows();
+      };
+
+      const openTagPicker = (slotIndex: number) => {
+        activeProblemPickerSlot = -1;
+        activeTagPickerSlot = slotIndex;
+        renderSlotRows();
+        requestAnimationFrame(() => {
+          const input = slotRows.querySelector("#tp-search") as unknown as HTMLInputElement | null;
+          input?.focus();
+        });
+      };
+
+      const renderSlotRows = () => {
+        const total = clamp(Number(count.value) || 1, 1, 21);
+        ensureSlots(total);
+        slotRows.innerHTML = workingSlots.map((slot, index) => {
+          const pinned = (slot.pinnedPid ?? "").trim();
+          const showProblemPicker = activeProblemPickerSlot === index;
+          const showTagPicker = activeTagPickerSlot === index;
+          return `
+          <div class="room-slot-row${pinned ? " is-pinned" : ""}" data-slot-index="${index}">
+            <span class="room-slot-index">${index + 1}</span>
+            <select class="room-slot-difficulty difficulty-select" data-field="difficulty" title="这一题的目标难度" ${pinned ? "disabled" : ""}>
+              <option value="">难度：自由</option>
+              ${difficultyMeta.map((item) => `<option value="${item.value}" ${slot.difficulty === item.value ? "selected" : ""} data-difficulty="${item.value}" style="--difficulty-color:${item.color}">${item.short}</option>`).join("")}
+            </select>
+            <input class="room-slot-weight" data-field="weight" type="number" min="0.5" max="20" step="any" value="${slot.weight}" title="权重（越高该题分值越高）">
+            <div class="room-slot-pin">
+              <input class="room-slot-pin-input" data-field="pin" placeholder="钦定题号，留空随机" title="填了就固定用这道题，不受难度区间限制" value="${escapeHtml(pinned)}">
+              <button type="button" class="room-slot-pin-btn" data-action="pick" title="从题库中搜索并选择">选择</button>
+              ${pinned ? `<button type="button" class="room-slot-pin-clear" data-action="unpin" title="取消钦定">×</button>` : ""}
+            </div>
+            <div class="room-slot-chips" data-field="chips">
+              ${slot.tags.length
+                ? slot.tags.map((tag) => `<span class="room-slot-chip" data-tag="${escapeHtml(tag)}">${escapeHtml(tag)}<button type="button" data-action="rmtag" data-tag="${escapeHtml(tag)}">×</button></span>`).join("")
+                : `<span class="room-slot-alltag" title="不选标签就是不限标签">全 Tag</span>`}
+              <button type="button" class="room-slot-tagadd" data-action="addtag" title="从题库标签中筛选（不选=全 Tag）">＋标签</button>
+            </div>
+          </div>
+          ${showProblemPicker ? `
+          <div class="slot-inline-picker" data-picker-slot="${index}">
+            <div class="slot-inline-head">
+              <strong>第 ${index + 1} 位 · 钦定题目</strong>
+              <button type="button" class="slot-inline-close" data-action="closepick" data-slot="${index}">收起</button>
+            </div>
+            <input id="pp-search" class="pp-search" placeholder="输入题号或标题关键词（如 P1001 / 线段树 / 背包）">
+            <div id="pp-hint" class="pp-hint">正在加载题库…</div>
+            <div id="pp-results" class="pp-results"></div>
+          </div>` : ""}
+          ${showTagPicker ? `
+          <div class="slot-inline-picker" data-picker-slot="${index}">
+            <div class="slot-inline-head">
+              <strong>第 ${index + 1} 位 · 选择标签</strong>
+              <button type="button" class="slot-inline-close" data-action="closetag" data-slot="${index}">完成</button>
+            </div>
+            <input id="tp-search" class="pp-search" placeholder="搜索标签（如 动态规划 / 图论 / 线段树）">
+            <div id="tp-hint" class="pp-hint">正在加载标签…</div>
+            <div id="tp-cloud" class="tp-cloud"></div>
+          </div>` : ""}
+        `;
+        }).join("");
+
+        Array.from(slotRows.querySelectorAll(".room-slot-difficulty") as unknown as ArrayLike<Element>)
+          .forEach((element) => paintDifficulty(element as unknown as HTMLSelectElement));
+
+        Array.from(slotRows.querySelectorAll(".room-slot-row") as unknown as ArrayLike<Element>)
+          .forEach((rowElement) => {
+            const row = rowElement as unknown as HTMLElement;
+            const index = Number(row.dataset.slotIndex);
+            const difficulty = row.querySelector("[data-field=difficulty]") as unknown as HTMLSelectElement;
+            const weight = row.querySelector("[data-field=weight]") as unknown as HTMLInputElement;
+            const pinInput = row.querySelector("[data-field=pin]") as unknown as HTMLInputElement;
+
+            difficulty.addEventListener("change", () => {
+              workingSlots[index].difficulty = difficulty.value ? (Number(difficulty.value) as DifficultyLevel) : undefined;
+              paintDifficulty(difficulty);
+              if (activeTagPickerSlot === index) renderSlotRows();
+            });
+            weight.addEventListener("input", () => {
+              workingSlots[index].weight = clamp(Number(weight.value) || 1, 0.5, 20);
+            });
+            const commitPin = () => {
+              const value = pinInput.value.trim();
+              if ((workingSlots[index].pinnedPid ?? "") === value) return;
+              if (!value) {
+                workingSlots[index].pinnedPid = undefined;
+                workingSlots[index].pinnedPlatform = undefined;
+                renderSlotRows();
+                return;
+              }
+              workingSlots[index].pinnedPid = value;
+              workingSlots[index].pinnedPlatform = inferPlatformFromPid(value);
+              renderSlotRows();
+            };
+            pinInput.addEventListener("change", commitPin);
+            pinInput.addEventListener("keydown", (event) => {
+              if ((event as KeyboardEvent).key === "Enter") { event.preventDefault(); commitPin(); }
+            });
+
+            row.querySelectorAll("button[data-action]").forEach((buttonElement) => {
+              const button = buttonElement as unknown as HTMLButtonElement;
+              button.addEventListener("click", (event) => {
+                event.preventDefault();
+                const action = button.dataset.action;
+                if (action === "pick") { openProblemPicker(index); return; }
+                if (action === "unpin") {
+                  workingSlots[index].pinnedPid = undefined;
+                  workingSlots[index].pinnedPlatform = undefined;
+                  renderSlotRows();
+                  return;
+                }
+                if (action === "rmtag") {
+                  const tag = button.dataset.tag ?? "";
+                  workingSlots[index].tags = workingSlots[index].tags.filter((item) => item !== tag);
+                  renderSlotRows();
+                  return;
+                }
+                if (action === "addtag") { openTagPicker(index); }
+              });
+            });
+          });
+
+        Array.from(slotRows.querySelectorAll("[data-action=closepick]") as unknown as ArrayLike<Element>)
+          .forEach((el) => {
+            (el as unknown as HTMLButtonElement).addEventListener("click", (event) => {
+              event.preventDefault();
+              closeProblemPicker();
+            });
+          });
+        Array.from(slotRows.querySelectorAll("[data-action=closetag]") as unknown as ArrayLike<Element>)
+          .forEach((el) => {
+            (el as unknown as HTMLButtonElement).addEventListener("click", (event) => {
+              event.preventDefault();
+              closeTagPicker();
+            });
+          });
+        if (activeProblemPickerSlot >= 0) {
+          const host = slotRows.querySelector(`[data-picker-slot="${activeProblemPickerSlot}"]`) as unknown as HTMLElement | null;
+          if (host) mountProblemPicker(host, activeProblemPickerSlot);
+        }
+        if (activeTagPickerSlot >= 0) {
+          const host = slotRows.querySelector(`[data-picker-slot="${activeTagPickerSlot}"]`) as unknown as HTMLElement | null;
+          if (host) {
+            const slot = workingSlots[activeTagPickerSlot];
+            mountTagPicker(host, slot.difficulty, slot.tags, tags => { slot.tags = tags; });
+          }
+        }
+      };
+
+      count.addEventListener("input", () => { if (!modeChoose.checked && !modeRecommend.checked) renderSlotRows(); });
+      popup.querySelector("#room-builder-slot-add")!.addEventListener("click", () => {
+        if (workingSlots.length >= 21) return;
+        workingSlots.push(defaultSlot(workingSlots.length));
+        count.value = String(workingSlots.length);
+        renderSlotRows();
+      });
+      popup.querySelector("#room-builder-slot-reset")!.addEventListener("click", () => {
+        workingSlots = [];
+        slotBackup = [];
+        const total = clamp(Number(count.value) || 1, 1, 21);
+        ensureSlots(total);
+        renderSlotRows();
+      });
+
       syncCustom();
     },
     preConfirm: () => {
@@ -1759,40 +2188,133 @@ const openCreateRoomDialog = async () => {
         Swal.showValidationMessage("没有识别到有效的自定义题目");
         return false;
       }
-      const low = popup.querySelector("#room-builder-low");
-      const high = popup.querySelector("#room-builder-high");
-      if (!(low instanceof HTMLSelectElement) || !(high instanceof HTMLSelectElement)) return false;
-      const difficultyLow = Number(low.value) as DifficultyLevel;
-      const difficultyHigh = Number(high.value) as DifficultyLevel;
-      if (!custom.length && difficultyLow > difficultyHigh) {
-        Swal.showValidationMessage("最低难度不能高于最高难度");
-        return false;
+      const roomMode = popup.querySelector<HTMLInputElement>("#room-mode-choose")!.checked
+        ? "choose"
+        : popup.querySelector<HTMLInputElement>("#room-mode-recommend")!.checked
+          ? "recommend"
+          : "manual";
+
+      if (roomMode === "recommend" && !custom.length) {
+        const raw = popup.querySelector<HTMLInputElement>("#room-builder-recommend-input")!.value;
+        const parsed = parseDifficultySequence(raw);
+        if (parsed.error) {
+          Swal.showValidationMessage(parsed.error);
+          return false;
+        }
+        if (parsed.levels.length > 21) {
+          Swal.showValidationMessage(`题目数量不能超过 21 道（当前 ${parsed.levels.length} 道）`);
+          return false;
+        }
+        return {
+          count: parsed.levels.length,
+          roomMode,
+          recommendSequence: raw.trim(),
+          chooseTagLevels: [],
+          chooseTagRed: "",
+          chooseTagBlue: "",
+          customProblems,
+          slotConfigEnabled: false,
+          slotDraft: buildRecommendedSlots(parsed.levels),
+          unrated: popup.querySelector<HTMLInputElement>("#room-builder-unrated")!.checked
+        };
       }
-      const ratios = Object.fromEntries((["luogu", "codeforces", "atcoder"] as ProblemPlatform[]).map((platform) => {
-        const enabled = popup.querySelector<HTMLInputElement>(`#room-builder-${platform}-enabled`)!.checked;
-        const weight = Number(popup.querySelector<HTMLInputElement>(`#room-builder-${platform}-weight`)!.value);
-        return [platform, enabled ? clamp(weight, 1, 20) : 0];
-      })) as PlatformRatios;
-      if (!custom.length && Object.values(ratios).every((value) => value === 0)) {
-        Swal.showValidationMessage("至少选择一个题目来源");
-        return false;
+
+      if (roomMode === "choose" && !custom.length) {
+        const levels: DifficultyLevel[] = [];
+        Array.from(popup.querySelectorAll(".choose-level-input") as unknown as ArrayLike<Element>).forEach((el) => {
+          const input = el as unknown as HTMLInputElement;
+          const rawValue = Number(input.value);
+          const n = Number.isFinite(rawValue) ? Math.max(0, Math.min(10, Math.floor(rawValue))) : 0;
+          const level = Number(input.dataset.level) as DifficultyLevel;
+          for (let i = 0; i < n; i += 1) levels.push(level);
+        });
+        const error = validateChooseTagConfig(levels);
+        if (error) {
+          Swal.showValidationMessage(error);
+          return false;
+        }
+        return {
+          count: levels.length,
+          roomMode,
+          recommendSequence: draft.recommendSequence ?? "",
+          chooseTagLevels: levels,
+          chooseTagRed: "",
+          chooseTagBlue: "",
+          customProblems,
+          slotConfigEnabled: false,
+          slotDraft: buildChooseTagSlots(levels),
+          unrated: popup.querySelector<HTMLInputElement>("#room-builder-unrated")!.checked
+        };
+      }
+
+      const rows = Array.from(popup.querySelectorAll(".room-slot-row") as unknown as ArrayLike<Element>) as unknown as HTMLElement[];
+      const slots: ProblemSlot[] = workingSlots.map((slot, index) => {
+        const row = rows[index];
+        let difficulty = slot.difficulty;
+        let weight = slot.weight;
+        let pinnedPid = (slot.pinnedPid ?? "").trim();
+        if (row) {
+          const difficultyValue = (row.querySelector("[data-field=difficulty]") as unknown as HTMLSelectElement)?.value ?? "";
+          const weightValue = Number((row.querySelector("[data-field=weight]") as unknown as HTMLInputElement)?.value);
+          const pinValue = (row.querySelector("[data-field=pin]") as unknown as HTMLInputElement)?.value ?? "";
+          pinnedPid = pinValue.trim();
+          difficulty = pinnedPid ? undefined : (difficultyValue ? (Number(difficultyValue) as DifficultyLevel) : undefined);
+          weight = clamp(Number.isFinite(weightValue) && weightValue > 0 ? weightValue : 1, 0.5, 20);
+        }
+        return {
+          difficulty,
+          tags: [...slot.tags],
+          tagMode: "any",
+          weight,
+          ...(pinnedPid ? {
+            pinnedPid,
+            pinnedPlatform: slot.pinnedPid && slot.pinnedPid.trim().toLowerCase() === pinnedPid.toLowerCase() && slot.pinnedPlatform
+              ? slot.pinnedPlatform
+              : inferPlatformFromPid(pinnedPid)
+          } : {})
+        } as ProblemSlot;
+      });
+      if (!custom.length) {
+        if (!slots.length) {
+          Swal.showValidationMessage("题位配置至少需要 1 行");
+          return false;
+        }
+        const noDifficulty = slots.findIndex((slot) => !slot.difficulty && !slot.pinnedPid?.trim());
+        if (noDifficulty >= 0) {
+          Swal.showValidationMessage(`第 ${noDifficulty + 1} 位还没选难度`);
+          return false;
+        }
+        const pinnedList = slots.map((slot) => (slot.pinnedPid ?? "").trim().toLowerCase()).filter(Boolean);
+        const duplicated = pinnedList.find((pid, index) => pinnedList.indexOf(pid) !== index);
+        if (duplicated) {
+          Swal.showValidationMessage(`题号 ${duplicated.toUpperCase()} 被钦定了多次，请检查`);
+          return false;
+        }
       }
       return {
-        count: custom.length || clamp(Number(popup.querySelector<HTMLInputElement>("#room-builder-count")!.value), 1, 21),
-        difficultyLow,
-        difficultyHigh,
-        ratios,
+        count: custom.length || slots.length || clamp(Number(popup.querySelector<HTMLInputElement>("#room-builder-count")!.value), 1, 21),
+        roomMode,
+        recommendSequence: draft.recommendSequence ?? "",
+        chooseTagLevels: [],
+        chooseTagRed: draft.chooseTagRed ?? "",
+        chooseTagBlue: draft.chooseTagBlue ?? "",
         customProblems,
+        slotConfigEnabled: !custom.length,
+        slotDraft: slots,
         unrated: custom.length > 0 || popup.querySelector<HTMLInputElement>("#room-builder-unrated")!.checked
       };
     }
   });
   if (!result.isConfirmed || !result.value) return;
   draft.roomCount = result.value.count;
-  draft.difficultyLow = result.value.difficultyLow;
-  draft.difficultyHigh = result.value.difficultyHigh;
-  draft.ratios = result.value.ratios;
+  draft.roomMode = result.value.roomMode;
+  draft.recommendSequence = result.value.recommendSequence;
+  draft.chooseTagLevels = result.value.chooseTagLevels;
+  draft.chooseTagRed = result.value.chooseTagRed;
+  draft.chooseTagBlue = result.value.chooseTagBlue;
   draft.customProblems = result.value.customProblems;
+  draft.slotConfigEnabled = result.value.slotConfigEnabled;
+  draft.slotDraft = result.value.slotDraft;
   draft.unrated = result.value.unrated;
   await submitCreateRoom();
 };
@@ -1815,7 +2337,46 @@ const submitCreateRoom = async (event?: Event) => {
     draft.roomCount = customProblems.length;
     draft.unrated = true;
   }
-  if (!customProblems.length && draft.difficultyLow <= 2) {
+  let problems: Problem[];
+  try {
+    if (customProblems.length) {
+      problems = customProblems;
+      draft.pickerStatus = `已使用 ${customProblems.length} 道自定义题目`;
+    } else {
+      draft.pickerStatus = "正在读取题库并抽题";
+      downloadProgress = { luogu: { percent: 0, status: "等待下载" }, codeforces: { percent: 0, status: "等待下载" }, atcoder: { percent: 0, status: "等待下载" } };
+      void openBankLoadingModal();
+      problems = await pickProblemsBySlots(
+        draft.slotDraft,
+        nextRoom,
+        (platform, percent, status) => {
+          downloadProgress[platform] = { percent, status };
+          Swal.update({ html: problemBankProgressHtml() });
+        },
+        async () => {
+          const ok = await confirmLuoguDirectDownload();
+          if (ok) openBankLoadingModal();
+          return ok;
+        }
+      );
+      const scores = weightedScores(draft.slotDraft.map((slot) => slot.weight));
+      problems = problems.map((problem, index) => ({ ...problem, score: scores[index] ?? problem.score }));
+    }
+    if (!problems.length) throw new Error("没有抽到题目，请检查题位配置");
+    draft.pickerStatus = `已抽取 ${problems.length} 题`;
+    Swal.close();
+  } catch (error) {
+    Swal.close();
+    draft.pickerStatus = "";
+    setStatus(error instanceof Error ? error.message : "题库抽取失败", "error");
+    return;
+  }
+  const actualDifficulties = problems
+    .map((problem) => problem.difficulty)
+    .filter((level): level is DifficultyLevel => Number.isFinite(level as number));
+  const actualMinimumDifficulty = actualDifficulties.length ? Math.min(...actualDifficulties.map(Number)) : undefined;
+  const isLowRoom = !customProblems.length && actualMinimumDifficulty !== undefined && actualMinimumDifficulty <= 2;
+  if (isLowRoom) {
     try {
       if (!(await fetchLowRoomAvailability(identity.luoguName))) {
         setStatus("今天已经创建过包含橙题或更低难度题目的房间", "error");
@@ -1827,34 +2388,6 @@ const submitCreateRoom = async (event?: Event) => {
     }
   }
   if (!(await leaveOrCloseCurrentMatchForNewRoom())) return;
-  let problems: Problem[];
-  try {
-    if (customProblems.length) {
-      problems = customProblems;
-      draft.pickerStatus = `已使用 ${customProblems.length} 道自定义题目`;
-    } else {
-      draft.pickerStatus = "正在读取题库";
-      downloadProgress = { luogu: { percent: 0, status: "等待下载" }, codeforces: { percent: 0, status: "等待下载" }, atcoder: { percent: 0, status: "等待下载" } };
-      void openBankLoadingModal();
-      problems = await pickProblems(count, nextRoom, draft.difficultyLow, draft.difficultyHigh, draft.ratios, (platform, percent, status) => {
-        downloadProgress[platform] = { percent, status };
-        Swal.update({ html: problemBankProgressHtml() });
-      }, async () => {
-        const ok = await confirmLuoguDirectDownload();
-        if (ok) openBankLoadingModal();
-        return ok;
-      });
-    }
-    problems = sortProblemsByDifficulty(problems);
-    if (!problems.length) throw new Error("当前难度和题库没有可用题目，请调整难度或比例后重试");
-    draft.pickerStatus = `已抽取 ${problems.length} 题`;
-    Swal.close();
-  } catch (error) {
-    Swal.close();
-    draft.pickerStatus = "";
-    setStatus(error instanceof Error ? error.message : "题库抽取失败", "error");
-    return;
-  }
 
   pendingRoomSetup = {
     roomId: nextRoom,
@@ -1862,9 +2395,7 @@ const submitCreateRoom = async (event?: Event) => {
     count,
     customProblems,
     rated: customProblems.length ? false : !draft.unrated,
-    difficultyLow: draft.difficultyLow,
-    difficultyHigh: draft.difficultyHigh,
-    ratios: { ...draft.ratios }
+    slotDraft: draft.slotDraft.map((slot) => ({ ...slot, tags: [...slot.tags] }))
   };
   const configuredEvent: DuelEvent = {
     type: "room.configured",
@@ -1876,7 +2407,15 @@ const submitCreateRoom = async (event?: Event) => {
     problems,
     rated: customProblems.length ? false : !draft.unrated,
     hostName: identity.luoguName,
-    minimumDifficulty: customProblems.length ? undefined : draft.difficultyLow
+    minimumDifficulty: customProblems.length
+      ? undefined
+      : (() => {
+          const levels = problems
+            .map((problem) => problem.difficulty)
+            .filter((level): level is DifficultyLevel => Number.isFinite(level as number))
+            .map(Number);
+          return levels.length ? Math.min(...levels) : undefined;
+        })()
   };
   try {
     await publishEnvelope(nextRoom, nextSecret, await signEvent(identity, configuredEvent));
@@ -1901,7 +2440,7 @@ const submitCreateRoom = async (event?: Event) => {
   }
 };
 
-const problemBankProgressHtml = (): string => (["luogu", "codeforces", "atcoder"] as ProblemPlatform[])
+const problemBankProgressHtml = (): string => [...new Set<ProblemPlatform>(["luogu", ...draft.slotDraft.flatMap(slot => slot.pinnedPid ? [slot.pinnedPlatform ?? inferPlatformFromPid(slot.pinnedPid)] : [])])]
   .map((platform) => {
     const progress = downloadProgress[platform];
     return `<div class="swal-bank-progress"><div><strong>${platformLabel(platform)}</strong><span>${progress.status}</span><b>${progress.percent}%</b></div><progress max="100" value="${progress.percent}"></progress></div>`;
@@ -1913,9 +2452,14 @@ const recoverPendingRoomSetup = async () => {
   if (!setup || setup.roomId !== roomId || recoveringRoomSetup) return;
   recoveringRoomSetup = true;
   try {
-    const problems = setup.customProblems.length
-      ? sortProblemsByDifficulty(setup.customProblems)
-      : sortProblemsByDifficulty(await pickProblems(setup.count, `${setup.roomId}:${crypto.randomUUID()}`, setup.difficultyLow, setup.difficultyHigh, setup.ratios, () => undefined, confirmLuoguDirectDownload));
+    let problems: Problem[];
+    if (setup.customProblems.length) {
+      problems = sortProblemsByDifficulty(setup.customProblems);
+    } else {
+      const drawn = await pickProblemsBySlots(setup.slotDraft, `${setup.roomId}:${crypto.randomUUID()}`, () => undefined, confirmLuoguDirectDownload);
+      const scores = weightedScores(setup.slotDraft.map((slot) => slot.weight));
+      problems = drawn.map((problem, index) => ({ ...problem, score: scores[index] ?? problem.score }));
+    }
     if (!problems.length) throw new Error("重新抽题失败");
     const event: DuelEvent = {
       type: "room.configured",
@@ -1927,7 +2471,15 @@ const recoverPendingRoomSetup = async () => {
       problems,
       rated: setup.rated,
       hostName: identity.luoguName,
-      minimumDifficulty: setup.customProblems.length ? undefined : setup.difficultyLow
+      minimumDifficulty: setup.customProblems.length
+        ? undefined
+        : (() => {
+            const levels = problems
+              .map((problem) => problem.difficulty)
+              .filter((level): level is DifficultyLevel => Number.isFinite(level as number))
+              .map(Number);
+            return levels.length ? Math.min(...levels) : undefined;
+          })()
     };
     await publishEnvelope(setup.roomId, setup.secret, await signEvent(identity, event));
     await replaceRoomSnapshot();
@@ -2034,11 +2586,20 @@ const leaveOrCloseCurrentMatchForNewRoom = async (action = "创建新房间"): P
     return true;
   }
   const host = activeState.hostId === identity.id;
-  const message = host
-    ? `你正在主持一场未结束的比赛。${action}会关闭当前房间，是否继续？`
-    : `你正在参加一场未结束的比赛。${action}会退出当前房间，是否继续？`;
+  // 比赛进入 arena 或 choosing 后服务端只允许管理员关闭房间，房主改为走 player.left。
+  const inArena = activeState.phase === "arena" || activeState.phase === "choosing";
+  const mustLeaveInsteadOfClose = host && inArena;
+  const message = mustLeaveInsteadOfClose
+    ? `你正在主持一场进行中的比赛。${action}会退出这场对决（视为认输），是否继续？`
+    : host
+      ? `你正在主持一场未结束的比赛。${action}会关闭当前房间，是否继续？`
+      : `你正在参加一场未结束的比赛。${action}会退出当前房间，是否继续？`;
   const confirmation = await Swal.fire({
-    title: host ? `关闭当前房间并${action}？` : `退出当前比赛并${action}？`,
+    title: mustLeaveInsteadOfClose
+      ? `退出当前比赛并${action}？`
+      : host
+        ? `关闭当前房间并${action}？`
+        : `退出当前比赛并${action}？`,
     text: message,
     icon: "warning",
     showCancelButton: true,
@@ -2061,7 +2622,7 @@ const leaveOrCloseCurrentMatchForNewRoom = async (action = "创建新房间"): P
     lamport: activeState.lamport + 1,
     issuedAt: Date.now()
   };
-  const event: DuelEvent = host
+  const event: DuelEvent = host && !inArena
     ? { ...base, type: "room.closed", reason: "房主创建新房间", actorName: identity.luoguName }
     : { ...base, type: "player.left" };
   const envelope = await signEvent(identity, event);
@@ -2118,10 +2679,14 @@ const openVote = async (kind: VoteKind, targetPid?: string, replacement?: Proble
 const replaceProblem = async (targetPid: string) => {
   const current = state.problems.find((problem) => problem.pid === targetPid);
   if (!current || replacingProblems.has(targetPid) || Object.values(state.votes).some((vote) => vote.kind === "replace-problem" && vote.targetPid === targetPid && vote.status === "open") || state.phase !== "arena") return;
+  if (current.solvedBy) {
+    setStatus(`${targetPid} 已被 ${current.solvedBy.luoguName} 抢下，不能换题`, "error");
+    return;
+  }
   replacingProblems.add(targetPid);
   notify();
   try {
-    setStatus(`正在为 ${targetPid} 查找低一级题目`);
+    setStatus(`正在为 ${targetPid} 查找同难度题目`);
     const replacement = await pickReplacementProblem(
       current,
       state.problems,
@@ -2362,8 +2927,134 @@ const Home = () => (
   </main>
 );
 
+const ChooseTagPanel = () => {
+  if (state.phase !== "choosing") return null;
+  const myTeam = state.players[identity.id]?.team;
+  const isPlayer = myTeam === "red" || myTeam === "blue";
+  const deadline = state.choosingUntil ?? 0;
+  const remainingMs = Math.max(0, deadline - Date.now());
+  const remainingSec = Math.ceil(remainingMs / 1000);
+  const owned = state.problems.filter((p) => p.chosenBy && !p.chosenBy.skipped);
+  const mine = isPlayer ? owned.filter((p) => p.chosenBy!.team === myTeam) : [];
+  const submitted = new Set(state.tagChosenTeams ?? []);
+
+  return (
+    <section class="panel choose-tag-panel">
+      <PanelTitle icon={<Tag size={16} />} title="CHOOSE TAG" detail={`${remainingSec}s`} />
+      <p class="choose-tag-intro">
+        双方各自为本队负责的题目选标签，限时 60 秒。
+        未提交的队，其题目视为<b>全集</b>（不限标签）。
+      </p>
+      <div class="choose-tag-status">
+        <span class={submitted.has("red") ? "done" : ""}>红方 {submitted.has("red") ? "已提交" : "等待中"}</span>
+        <span class={submitted.has("blue") ? "done" : ""}>蓝方 {submitted.has("blue") ? "已提交" : "等待中"}</span>
+      </div>
+
+      {isPlayer ? (
+        submitted.has(myTeam) ? (
+          <p class="choose-tag-done">本队已提交，等待对方…</p>
+        ) : (
+          <>
+            <div class="choose-tag-list">
+              {mine.map((problem) => {
+                const picked = draft.tagPicks[problem.pid] ?? [];
+                return (
+                  <div class="choose-tag-item" key={problem.pid}>
+                    <div class="choose-tag-item-head">
+                      <code>第 {state.problems.indexOf(problem) + 1} 题</code>
+                      <span class="choose-tag-item-title choose-tag-hidden">题目保密</span>
+                      <DifficultyBadge level={problem.difficulty ?? 0} />
+                    </div>
+                    <div class="choose-tag-item-tags">
+                      {picked.length
+                        ? picked.map((tag) => <span class="room-slot-chip" key={tag}>{tag}</span>)
+                        : <em class="choose-tag-none">全集（不限标签）</em>}
+                      <button
+                        type="button"
+                        class="room-slot-tagadd"
+                        onClick={() => void pickTagsForProblem(problem, state.problems.indexOf(problem) + 1)}
+                      >＋ 标签</button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {mine.length ? (
+              <button class="primary" onClick={() => void submitTagPicks(myTeam)}>提交本队选择</button>
+            ) : (
+              <p class="choose-tag-done">本队没有需要选标签的题目</p>
+            )}
+          </>
+        )
+      ) : (
+        <p class="choose-tag-done">{myTeam === "spectator" ? "观战中，等待双方选完标签" : "等待双方选完标签"}</p>
+      )}
+    </section>
+  );
+};
+
+const pickTagsForProblem = async (problem: Problem, order: number) => {
+  const voteRoom = roomId;
+  const pid = problem.pid;
+  let current = draft.tagPicks[pid] ?? [];
+  const result = await Swal.fire({
+    title: `为第 ${order} 题选择标签`,
+    html: `
+      <div class="tag-picker">
+        <input id="tp-search" class="pp-search" placeholder="搜索标签（如 动态规划 / 图论 / 线段树）">
+        <div id="tp-hint" class="pp-hint">正在加载标签…</div>
+        <div id="tp-cloud" class="tp-cloud"></div>
+      </div>
+    `,
+    showCancelButton: true,
+    confirmButtonText: "确定",
+    cancelButtonText: "取消",
+    customClass: { popup: "duel-swal tag-picker-swal", confirmButton: "duel-swal-confirm", cancelButton: "duel-swal-cancel" },
+    didOpen: () => {
+      const host = Swal.getHtmlContainer()!;
+      mountTagPicker(host, problem.difficulty, current, tags => { current = tags; });
+      host.querySelector<HTMLInputElement>("#tp-search")?.focus();
+    }
+  });
+  if (!result.isConfirmed || roomId !== voteRoom || state.phase !== "choosing") return;
+  draft.tagPicks = { ...draft.tagPicks, [pid]: [...current] };
+  notify();
+};
+
+const submitTagPicks = async (team: "red" | "blue") => {
+  const owned = state.problems.filter((p) => p.chosenBy && !p.chosenBy.skipped && p.chosenBy.team === team);
+  const picks: Record<string, string[]> = {};
+  for (const problem of owned) {
+    picks[problem.pid] = draft.tagPicks[problem.pid] ?? [];
+  }
+  const voteRoom = roomId;
+  const secret = roomSecret;
+  try {
+    const bank = await loadSlotBank();
+    if (roomId !== voteRoom || state.phase !== "choosing") return;
+    const drawn = resolveTagVote(state.problems, team, picks, bank, voteRoom);
+    const event = { ...baseEvent("tag.chosen"), team, picks, drawn } as DuelEvent;
+    const envelope = await signEvent(identity, event);
+    await publishEnvelope(event.roomId, secret, envelope);
+    if (roomId !== voteRoom) return;
+    await receiveEnvelope(envelope);
+    setStatus("已提交本队标签");
+  } catch (error) {
+    setStatus(friendlyError(error, "提交失败"), "error");
+  }
+};
+
 const Room = () => {
   if (!lastRoomLiveStateAt && !state.problems.length) return <RoomSkeleton />;
+  if (state.phase === "choosing") {
+    return <main class="room-grid room-choosing">
+      <MatchIsland />
+      <section class="panel comms-panel">
+        <Chat />
+      </section>
+      <ChooseTagPanel />
+    </main>;
+  }
   return <main class="room-grid">
     <MatchIsland />
 
@@ -2945,7 +3636,7 @@ const Problems = () => (
     {state.problems.map((problem, index) => (
       <article class={`problem-card ${problem.solvedBy?.team ?? ""}`} key={`${problem.platform ?? "luogu"}:${problem.pid}`}>
         <div>
-          {state.phase === "lobby" ? (
+          {state.phase === "lobby" || state.phase === "choosing" ? (
             <span class="problem-mask">P{String(index + 1).padStart(4, "0")}</span>
           ) : (
             <div class="problem-heading">
@@ -2971,7 +3662,7 @@ const Problems = () => (
               {judgingProblems.has(`${problem.platform ?? "luogu"}:${problem.pid}`) ? <RefreshCw class="spin" size={13} /> : null}
               {judgingProblems.has(`${problem.platform ?? "luogu"}:${problem.pid}`) ? "同步中" : "判题"}
             </button>
-            <button disabled={replacingProblems.has(problem.pid) || Object.values(state.votes).some((vote) => vote.kind === "replace-problem" && vote.targetPid === problem.pid && vote.status === "open")} onClick={() => void replaceProblem(problem.pid)}>{replacingProblems.has(problem.pid) ? <RefreshCw class="spin" size={13} /> : null}{replacingProblems.has(problem.pid) ? "查找中" : "换题"}</button>
+            <button disabled={Boolean(problem.solvedBy) || replacingProblems.has(problem.pid) || Object.values(state.votes).some((vote) => vote.kind === "replace-problem" && vote.targetPid === problem.pid && vote.status === "open")} onClick={() => void replaceProblem(problem.pid)}>{replacingProblems.has(problem.pid) ? <RefreshCw class="spin" size={13} /> : null}{replacingProblems.has(problem.pid) ? "查找中" : "换题"}</button>
             <button onClick={() => void openVote("delete-problem", problem.pid)}>删题</button>
           </div>
         ) : null}
@@ -3875,6 +4566,11 @@ const History = () => {
 
 const joinRoom = async (room: RoomListing) => {
   if (joiningRoom || creatingRoom) return;
+  const currentRoomId = mode === "room" ? roomId : (readActiveRoom()?.roomId ?? "");
+  if (currentRoomId && currentRoomId === room.roomId) {
+    location.hash = `room=${room.roomId}&secret=${room.secret}`;
+    return;
+  }
   joiningRoom = true;
   notify();
   try {
@@ -4671,7 +5367,13 @@ const rememberActiveRoomIfNeeded = () => {
     localStorage.setItem(activeRoomKey, JSON.stringify({ roomId, secret: roomSecret }));
     return;
   }
-  if (mode === "room" || state.phase === "finished" || blockedByBan()) localStorage.removeItem(activeRoomKey);
+  if (blockedByBan() || (state.phase === "finished" && readActiveRoom()?.roomId === roomId)) {
+    localStorage.removeItem(activeRoomKey);
+    return;
+  }
+  if (mode === "room" && !isTeam(seat)) {
+    localStorage.removeItem(activeRoomKey);
+  }
 };
 
 const readActiveRoom = (): { roomId: string; secret?: string } | null => {

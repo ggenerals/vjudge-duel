@@ -82,7 +82,9 @@ wrangler deploy
 
 ### 题目选择
 
-`problemPicker` 处理难度标准化和从离线缓存的题库中进行平衡采样，支持自定义题目输入。 
+支持推荐模式（输入难度序列自动分配权重）、手动逐题配置（独立难度 / 权重 / 多标签 / 钦定题号）和 `Choose tag` 模式（双方准备后 60 秒内各为自己的题位选标签并提交，留空或超时沿用建房时抽取的题目）。
+
+默认仅从洛谷抽题。随附题库 `bank_luogu_slim.json` 与 Worker `/api/problem-bank/luogu` 月度更新缓存统一使用精简 JSON 格式（仅保留 `pid`、`title`、`difficulty`、`tags`）。 
 
 ### 比赛流程
 
